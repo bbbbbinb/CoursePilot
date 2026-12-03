@@ -55,18 +55,29 @@ class FakeStructuredModel:
         return self.decision
 
 
+class FailingStructuredModel:
+    async def ainvoke(self, messages: list[Any]) -> SupervisorDecision:
+        raise RuntimeError("structured output unavailable")
+
+
 class FakeChatModel:
     def __init__(
         self,
         decision: SupervisorDecision,
         answer: str,
+        structured_error: Exception | None = None,
     ) -> None:
         self.decision = decision
         self.answer = answer
+        self.structured_error = structured_error
         self.structured_calls: list[list[Any]] = []
+        self.structured_methods: list[str | None] = []
         self.answer_calls: list[list[Any]] = []
 
-    def with_structured_output(self, schema):
+    def with_structured_output(self, schema, **kwargs):
+        self.structured_methods.append(kwargs.get("method"))
+        if self.structured_error is not None:
+            return FailingStructuredModel()
         return FakeStructuredModel(self.decision, self.structured_calls)
 
     async def astream(self, messages: list[Any]):
@@ -145,6 +156,7 @@ def test_direct_route_does_not_retrieve(monkeypatch) -> None:
     assert result["messages"][-1].content == "你好，我是知衡。"
     assert "知衡" in model.answer_calls[0][0].content
     assert "不得自称 CoursePilot" in model.answer_calls[0][0].content
+    assert model.structured_methods == ["json_mode"]
 
 
 def test_clarify_route_streams_question_without_retrieval(monkeypatch) -> None:
@@ -229,6 +241,47 @@ def test_course_route_uses_deterministic_retrieval(monkeypatch) -> None:
     assert result["sources"][0]["source_type"] == "course"
     assert result["answer"] == "递归需要基准情形 [1]。"
     assert [name for name, _ in events].count("sources") == 1
+
+
+def test_follow_up_uses_history_when_structured_route_fails(
+    monkeypatch,
+) -> None:
+    model = FakeChatModel(
+        SupervisorDecision(route="course_query", resolved_query=""),
+        "杭州出差住宿费上限为每间夜500元 [1]。",
+        structured_error=RuntimeError("structured output unavailable"),
+    )
+    calls: list[str] = []
+
+    def retrieve(question: str, top_k: int) -> RetrievalResult:
+        calls.append(question)
+        return make_retrieval(sufficient=True)
+
+    monkeypatch.setattr(nodes, "get_chat_model", lambda: model)
+    monkeypatch.setattr(nodes, "retrieve_documents", retrieve)
+
+    graph = build_course_tutor_graph()
+    result = asyncio.run(
+        graph.ainvoke(
+            {
+                "messages": [
+                    HumanMessage(content="上海出差住宿标准是多少？"),
+                    AIMessage(content="上海出差住宿费上限为每间夜650元 [1]。"),
+                    HumanMessage(content="那杭州呢？"),
+                ],
+                "question": "那杭州呢？",
+                "top_k": 4,
+                "allow_web": False,
+            }
+        )
+    )
+
+    assert calls == [
+        "上一轮用户问题：上海出差住宿标准是多少？\n"
+        "当前追问：那杭州呢？"
+    ]
+    assert result["resolved_query"] == calls[0]
+    assert result["answer"] == "杭州出差住宿费上限为每间夜500元 [1]。"
 
 
 def test_insufficient_course_evidence_refuses_without_web(monkeypatch) -> None:

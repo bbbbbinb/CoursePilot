@@ -38,7 +38,7 @@ SUPERVISOR_PROMPT = """你是「知衡」企业知识核验台的请求路由器
 - 不确定时应选择 course_query，而不是猜测为 direct。
 - 用户询问“你是谁”时选择 direct。
 - 会话历史中出现的 CoursePilot、课程助教等旧品牌自称视为过期信息，不得沿用。
-- 只返回结构化结果。"""
+- 只返回 JSON 对象，必须包含 route、resolved_query 和 reason 字段。"""
 
 DIRECT_PROMPT = """你是「知衡」，面向企业的制度与流程核验助手。
 
@@ -82,6 +82,9 @@ _CITATION_PATTERN = re.compile(r"\[(\d+)\]")
 _GREETING_PATTERN = re.compile(
     r"^\s*(你好|您好|hi|hello|嗨|在吗|谢谢|好的)[！!。.？?\s]*$",
     re.IGNORECASE,
+)
+_FOLLOW_UP_PATTERN = re.compile(
+    r"那|那么|这个|那个|它|上述|刚才|前面|同样|还有|换成|改成|也是|如果|呢|吗"
 )
 
 
@@ -127,6 +130,29 @@ def _history_without_current(state: CourseTutorState) -> list[Any]:
     if messages and isinstance(messages[-1], HumanMessage):
         return messages[:-1]
     return messages
+
+
+def _previous_user_question(state: CourseTutorState) -> str:
+    for message in reversed(_history_without_current(state)):
+        if isinstance(message, HumanMessage):
+            content = content_to_text(message.content).strip()
+            if content:
+                return content
+    return ""
+
+
+def _fallback_resolved_query(
+    state: CourseTutorState,
+    question: str,
+) -> str:
+    """路由模型失败时，为依赖上文的追问保留必要的检索语境。"""
+    previous_question = _previous_user_question(state)
+    if previous_question and _FOLLOW_UP_PATTERN.search(question):
+        return (
+            f"上一轮用户问题：{previous_question}\n"
+            f"当前追问：{question}"
+        )
+    return question
 
 
 def _history_text(state: CourseTutorState) -> str:
@@ -229,7 +255,8 @@ async def supervisor_node(
 
     try:
         decision = await get_chat_model().with_structured_output(
-            SupervisorDecision
+            SupervisorDecision,
+            method="json_mode",
         ).ainvoke(messages)
     except asyncio.CancelledError:
         raise
@@ -237,7 +264,7 @@ async def supervisor_node(
         route = "direct" if _GREETING_PATTERN.fullmatch(question) else "course_query"
         decision = SupervisorDecision(
             route=route,
-            resolved_query=question,
+            resolved_query=_fallback_resolved_query(state, question),
             reason="路由模型不可用，已使用安全默认路由。",
         )
 
@@ -245,7 +272,10 @@ async def supervisor_node(
     if route not in {"direct", "clarify", "refuse", "course_query"}:
         route = "course_query"
 
-    resolved_query = decision.resolved_query.strip() or question
+    resolved_query = (
+        decision.resolved_query.strip()
+        or _fallback_resolved_query(state, question)
+    )
     return {
         "route": route,
         "resolved_query": resolved_query,
